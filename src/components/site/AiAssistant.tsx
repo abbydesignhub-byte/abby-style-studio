@@ -22,6 +22,9 @@ export function AiAssistant() {
   const [input, setInput] = useState("");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
+  const [status, setStatus] = useState("open");
+  const launcherRef = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
@@ -41,18 +44,19 @@ export function AiAssistant() {
     try {
       const res = await thread({ data: session });
       setMessages([GREETING, ...res.messages]);
+      setStatus(res.status);
     } catch {
-      localStorage.removeItem(STORE_KEY);
+      try { localStorage.removeItem(STORE_KEY); } catch { /* ignore */ }
       setSession(null);
     }
   }, [session, thread]);
 
   useEffect(() => {
-    if (!open || !session) return;
+    if (!open || !session || busy) return;
     refresh();
     const t = setInterval(refresh, 15000);
     return () => clearInterval(t);
-  }, [open, session, refresh]);
+  }, [open, session, refresh, busy]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
@@ -72,14 +76,17 @@ export function AiAssistant() {
     setBusy(true);
     try {
       const res = await send({
-        data: { ...(session ?? {}), name: name || undefined, email: email || undefined, message: text },
+        data: { ...(session ?? {}), name, email, phone, message: text },
       });
       const s = { conversationId: res.conversationId, token: res.token };
-      localStorage.setItem(STORE_KEY, JSON.stringify(s));
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(s)); } catch { /* The conversation still works when browser storage is unavailable. */ }
       setSession(s);
       const t = await thread({ data: s });
       setMessages([GREETING, ...t.messages]);
+      setStatus(t.status);
     } catch {
+      setInput(text);
+      setMessages((m) => m.filter((v) => !v.id.startsWith("tmp-")));
       setError("Message failed to send. Please try again or WhatsApp 08055256283.");
     } finally {
       setBusy(false);
@@ -87,17 +94,20 @@ export function AiAssistant() {
   };
 
   const newChat = () => {
-    localStorage.removeItem(STORE_KEY);
+    try { localStorage.removeItem(STORE_KEY); } catch { /* ignore */ }
     setSession(null);
     setMessages([GREETING]);
+    setStatus("open");
   };
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end gap-3">
+    <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-50 flex flex-col items-end gap-3">
       {open && (
         <section
+          id="customer-support-chat"
           aria-label="Customer support chat"
-          className="panel-luxe flex h-[32rem] w-[min(23rem,calc(100vw-3rem))] flex-col overflow-hidden"
+          onKeyDown={(e) => { if (e.key === "Escape") { setOpen(false); launcherRef.current?.focus(); } }}
+          className="panel-luxe flex h-[min(36rem,calc(100dvh-7rem))] w-[min(23rem,calc(100vw-2rem))] flex-col overflow-hidden"
         >
           <header className="flex items-center gap-3 bg-gradient-ink px-4 py-3 text-ink-foreground">
             <span className="flex h-9 w-9 items-center justify-center rounded-full border border-gold/60 font-display text-sm tracking-widest text-gold">
@@ -110,17 +120,18 @@ export function AiAssistant() {
               </span>
             </span>
             {session && (
-              <button onClick={newChat} className="text-[10px] uppercase tracking-[0.2em] text-ink-foreground/70 hover:text-gold">
+              <button disabled={busy} onClick={newChat} className="min-h-11 px-2 text-[10px] uppercase tracking-[0.2em] text-ink-foreground/70 hover:text-gold">
                 New chat
               </button>
             )}
           </header>
 
-          <div className="flex-1 space-y-3 overflow-y-auto bg-background/60 p-4" aria-live="polite">
+          <p className="border-b border-border bg-card px-4 py-2 text-xs text-muted-foreground">AI-assisted on-site chat. No email or WhatsApp is sent.{status === "escalated" ? " Flagged for the support team." : ""}</p>
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-background/60 p-4" aria-live="polite">
             {messages.map((m) => (
               <div key={m.id} className={m.sender === "customer" ? "flex justify-end" : ""}>
                 <div
-                  className={`max-w-[85%] rounded-sm px-3 py-2 text-sm leading-relaxed ${
+                  className={`max-w-[85%] break-words rounded-sm px-3 py-2 text-sm leading-relaxed ${
                     m.sender === "customer"
                       ? "bg-gold text-primary-foreground"
                       : "border border-border bg-card text-foreground"
@@ -147,6 +158,7 @@ export function AiAssistant() {
           {!session && (
             <div className="grid grid-cols-2 gap-2 border-t border-border bg-card px-3 pt-3">
               <input
+                maxLength={80}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Name (optional)"
@@ -154,6 +166,7 @@ export function AiAssistant() {
                 className="rounded-sm border border-border bg-background px-2 py-1.5 text-xs"
               />
               <input
+                maxLength={120}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 type="email"
@@ -161,18 +174,20 @@ export function AiAssistant() {
                 aria-label="Your email"
                 className="rounded-sm border border-border bg-background px-2 py-1.5 text-xs"
               />
+              <input value={phone} maxLength={25} onChange={(e) => setPhone(e.target.value)} type="tel" placeholder="Phone (optional)" aria-label="Your phone" className="col-span-2 min-h-11 rounded-sm border border-border bg-background px-2 py-2 text-xs" />
             </div>
           )}
           <form onSubmit={submit} className="flex gap-2 bg-card p-3">
             <input
               ref={inputRef}
+              maxLength={1000}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder="Type your question…"
               aria-label="Message support"
-              className="flex-1 rounded-sm border border-border bg-background px-3 py-2 text-sm"
+              className="min-w-0 flex-1 rounded-sm border border-border bg-background px-3 py-2 text-sm"
             />
-            <button type="submit" disabled={busy} className="btn-gold px-4 py-2 text-[11px] disabled:opacity-50">
+            <button type="submit" disabled={busy || !input.trim()} className="btn-gold px-4 py-2 text-[11px] disabled:opacity-50">
               Send
             </button>
           </form>
@@ -180,6 +195,9 @@ export function AiAssistant() {
       )}
 
       <button
+        ref={launcherRef}
+        aria-expanded={open}
+        aria-controls="customer-support-chat"
         onClick={() => setOpen((o) => !o)}
         aria-label={open ? "Close support chat" : "Open support chat"}
         className="btn-gold flex items-center gap-2 px-5 py-3.5 text-[11px]"

@@ -29,6 +29,13 @@
       "when": 1794232132859,
       "tag": "0003_support_center",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798664577804,
+      "tag": "0004_support_analytics_summary",
+      "breakpoints": true
     }
   ]
 }

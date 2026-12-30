@@ -571,6 +571,18 @@ export type Database = {
           last_login: string
         }[]
       }
+      support_analytics_summary: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          ai_assisted_resolutions: number
+          avg_first_response_min: number
+          escalated: number
+          open: number
+          resolution_rate: number
+          resolved: number
+          total: number
+        }[]
+      }
     }
     Enums: {
       app_role: "admin" | "user"

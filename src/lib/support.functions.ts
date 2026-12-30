@@ -1,6 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { z } from "zod";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "@/integrations/supabase/types";
+import { shouldEscalate, canSendSupportReply } from "./support.logic";
 
 const SETTING_KEYS = [
   "support_ai_tone",
@@ -9,31 +12,29 @@ const SETTING_KEYS = [
   "support_hours",
 ] as const;
 
-type Db = any; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Db = SupabaseClient<Database>;
+type ConversationUpdate = Database["public"]["Tables"]["support_conversations"]["Update"];
 
 async function loadAiContext(db: Db) {
-  const { data: settings } = await db.from("site_settings").select("key, value").in("key", SETTING_KEYS);
+  const { data: settings, error: settingsError } = await db.from("site_settings").select("key, value").in("key", SETTING_KEYS);
   const s = Object.fromEntries((settings ?? []).map((r: { key: string; value: string }) => [r.key, r.value ?? ""]));
-  const { data: kb } = await db
+  const { data: kb, error: kbError } = await db
     .from("support_kb_articles")
     .select("title, content")
     .eq("is_published", true)
     .limit(40);
+  const { data: products, error: productError } = await db.from("products").select("name, price, description").eq("is_active", true).order("sort_order").limit(40);
+  if (settingsError || kbError || productError) throw new Error("Could not load support knowledge");
   return {
-    tone: s.support_ai_tone || "Warm and concise.",
-    business: s.support_business_info || "",
-    hours: s.support_hours || "",
-    keywords: String(s.support_escalation_keywords || "")
+    tone: s["support_ai_tone"] || "Warm and concise.",
+    business: s["support_business_info"] || "",
+    hours: s["support_hours"] || "",
+    keywords: String(s["support_escalation_keywords"] || "")
       .split(",")
       .map((k) => k.trim().toLowerCase())
       .filter(Boolean),
-    kb: (kb ?? []) as { title: string; content: string }[],
+    kb: [...(kb ?? []), { title: "Current catalogue prices (NGN)", content: (products ?? []).map((p) => `${p.name}: ₦${p.price}. ${p.description ?? ""}`).join("\n") }],
   };
-}
-
-export function shouldEscalate(text: string, keywords: string[]) {
-  const t = text.toLowerCase();
-  return keywords.some((k) => k && t.includes(k));
 }
 
 /* ---------------- Customer-facing (public, token-verified) ---------------- */
@@ -42,14 +43,15 @@ const sendSchema = z.object({
   conversationId: z.string().uuid().optional(),
   token: z.string().uuid().optional(),
   name: z.string().trim().max(80).optional().or(z.literal("")),
+  phone: z.string().trim().max(25).optional(),
   email: z.string().trim().email().max(120).optional().or(z.literal("")),
   message: z.string().trim().min(1).max(1000),
-});
+}).refine((v) => Boolean(v.conversationId) === Boolean(v.token), "Both conversation credentials are required");
 
 async function verifyConversation(db: Db, id: string, token: string) {
   const { data } = await db
     .from("support_conversations")
-    .select("id, access_token, status")
+    .select("id, access_token, status, assigned_to, first_response_at")
     .eq("id", id)
     .maybeSingle();
   if (!data || data.access_token !== token) throw new Error("Conversation not found");
@@ -62,14 +64,16 @@ export const supportSend = createServerFn({ method: "POST" })
     const { supabaseAdmin: db } = await import("@/integrations/supabase/client.server");
     let id = data.conversationId;
     let token = data.token;
+    let existing: Awaited<ReturnType<typeof verifyConversation>> | null = null;
     if (id && token) {
-      await verifyConversation(db, id, token);
+      existing = await verifyConversation(db, id, token);
     } else {
       const { data: created, error } = await db
         .from("support_conversations")
         .insert({
           customer_name: data.name || null,
           customer_email: data.email || null,
+          customer_phone: data.phone || null,
           subject: data.message.slice(0, 80),
         })
         .select("id, access_token")
@@ -79,22 +83,32 @@ export const supportSend = createServerFn({ method: "POST" })
       token = created.access_token;
     }
     const now = new Date().toISOString();
-    await db.from("support_messages").insert({
+    const { error: messageError } = await db.from("support_messages").insert({
       conversation_id: id,
       sender: "customer",
       author: data.name || "Customer",
       content: data.message,
     });
 
+    if (messageError) throw new Error("Could not save your message");
     const ctx = await loadAiContext(db);
-    const patch: Record<string, unknown> = { last_message_at: now };
+    const patch: ConversationUpdate = { last_message_at: now };
     if (data.name) patch.customer_name = data.name;
     if (data.email) patch.customer_email = data.email;
+    if (data.phone) patch.customer_phone = data.phone;
 
+    if (existing?.assigned_to || existing?.status === "escalated") {
+      const { error } = await db.from("support_conversations").update(patch).eq("id", id!);
+      if (error) throw new Error("Could not update conversation");
+      return { conversationId: id!, token: token!, escalated: true };
+    }
+    if (existing?.status === "resolved") { patch.status = "open"; patch.resolved_at = null; }
     if (shouldEscalate(data.message, ctx.keywords)) {
       patch.status = "escalated";
       patch.priority = "high";
-      await db.from("support_conversations").update(patch).eq("id", id);
+      if (!existing?.first_response_at) patch.first_response_at = now;
+      const { error: updateError } = await db.from("support_conversations").update(patch).eq("id", id);
+      if (updateError) throw new Error("Could not flag conversation");
       const reply =
         "Thanks for letting us know — I've passed this to our support team, who will reply here during support hours" +
         (ctx.hours ? ` (${ctx.hours})` : "") +
@@ -125,7 +139,7 @@ export const supportSend = createServerFn({ method: "POST" })
       reply = "I couldn't answer that right now — a team member will follow up here. You can also WhatsApp 08055256283.";
       patch.status = "pending";
     }
-    patch.ai_assisted = true;
+    if (patch.status !== "pending") patch.ai_assisted = true;
     await db.from("support_messages").insert({ conversation_id: id, sender: "ai", author: "AI assistant", content: reply });
     const { data: conv } = await db.from("support_conversations").select("first_response_at").eq("id", id).single();
     if (!conv?.first_response_at) patch.first_response_at = new Date().toISOString();
@@ -154,23 +168,20 @@ async function assertAdmin(context: { supabase: Db; userId: string; claims: Reco
   return (context.claims["email"] as string | undefined)?.toLowerCase() ?? "admin";
 }
 
-const adminFn = <T extends z.ZodTypeAny>(method: "GET" | "POST", schema?: T) =>
-  createServerFn({ method }).middleware([requireSupabaseAuth]).inputValidator((i: unknown) =>
-    (schema ? schema.parse(i) : undefined) as z.infer<T>,
-  );
-
-export const supportListConversations = adminFn("GET").handler(async ({ context }) => {
+export const supportListConversations = createServerFn({ method: "GET" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => z.object({ page: z.number().int().min(0).default(0), query: z.string().trim().max(80).default(""), status: z.enum(["all", "open", "pending", "escalated", "resolved"]).default("all") }).parse(i ?? {})).handler(async ({ context, data: input }) => {
   await assertAdmin(context);
-  const { data, error } = await context.supabase
-    .from("support_conversations")
-    .select("*")
-    .order("last_message_at", { ascending: false })
-    .limit(300);
-  if (error) throw new Error(error.message);
-  return data ?? [];
+  let query = context.supabase.from("support_conversations")
+    .select("is_demo, id, subject, customer_name, customer_email, customer_phone, status, priority, assigned_to, tags, last_message_at", { count: "exact" });
+  if (input.status !== "all") query = query.eq("status", input.status);
+  if (input.query) query = query.ilike("subject", `%${input.query.replace(/[%_]/g, "")}%`);
+  const { data, error, count } = await query.order("last_message_at", { ascending: false }).order("id").range(input.page * 25, input.page * 25 + 24);
+  if (error) throw new Error("Could not load the inbox");
+  return { rows: data ?? [], total: count ?? 0 };
 });
 
-export const supportGetConversation = adminFn("POST", z.object({ id: z.string().uuid() })).handler(
+export const supportGetConversation = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({ id: z.string().uuid() })).parse(i)).handler(
   async ({ data, context }) => {
     await assertAdmin(context);
     const db = context.supabase;
@@ -181,36 +192,34 @@ export const supportGetConversation = adminFn("POST", z.object({ id: z.string().
       db.from("support_notes").select("*").eq("conversation_id", data.id).order("created_at"),
     ]);
     // Customer profile: other conversations + orders matched by email/phone.
-    const ors = [
-      conv.customer_email ? `customer_email.eq.${conv.customer_email}` : null,
-      conv.customer_phone ? `customer_phone.eq.${conv.customer_phone}` : null,
-    ].filter(Boolean) as string[];
-    let orders: unknown[] = [];
-    let otherConversations: unknown[] = [];
-    if (ors.length) {
+    const identities = [
+      conv.customer_email ? { column: "customer_email" as const, value: conv.customer_email } : null,
+      conv.customer_phone ? { column: "customer_phone" as const, value: conv.customer_phone } : null,
+    ].filter((v) => v !== null);
+    const matches = await Promise.all(identities.map(async ({ column, value }) => {
       const [o, c] = await Promise.all([
-        db.from("orders").select("id, order_number, total, status, payment_status, created_at").or(ors.join(",")).order("created_at", { ascending: false }).limit(20),
-        db.from("support_conversations").select("id, subject, status, created_at").or(ors.join(",")).neq("id", data.id).order("created_at", { ascending: false }).limit(20),
+        db.from("orders").select("id, order_number, total, status, payment_status, created_at").eq(column, value).order("created_at", { ascending: false }).limit(20),
+        db.from("support_conversations").select("id, subject, status, created_at").eq(column, value).neq("id", data.id).order("created_at", { ascending: false }).limit(20),
       ]);
-      orders = o.data ?? [];
-      otherConversations = c.data ?? [];
-    }
+      if (o.error || c.error) throw new Error("Could not load customer history");
+      return { orders: o.data ?? [], conversations: c.data ?? [] };
+    }));
+    const orders = [...new Map(matches.flatMap((m) => m.orders).map((r) => [r.id, r])).values()];
+    const otherConversations = [...new Map(matches.flatMap((m) => m.conversations).map((r) => [r.id, r])).values()];
     return { conversation: conv, messages: messages ?? [], notes: notes ?? [], orders, otherConversations };
   },
 );
 
-export const supportUpdateConversation = adminFn(
-  "POST",
-  z.object({
+export const supportUpdateConversation = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({
     id: z.string().uuid(),
     status: z.enum(["open", "pending", "escalated", "resolved"]).optional(),
     priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
     assignedTo: z.string().trim().max(120).nullable().optional(),
     tags: z.array(z.string().trim().min(1).max(30)).max(12).optional(),
-  }),
-).handler(async ({ data, context }) => {
+  })).parse(i)).handler(async ({ data, context }) => {
   await assertAdmin(context);
-  const patch: Record<string, unknown> = {};
+  const patch: ConversationUpdate = {};
   if (data.status) {
     patch.status = data.status;
     patch.resolved_at = data.status === "resolved" ? new Date().toISOString() : null;
@@ -223,10 +232,8 @@ export const supportUpdateConversation = adminFn(
   return { ok: true };
 });
 
-export const supportAddNote = adminFn(
-  "POST",
-  z.object({ id: z.string().uuid(), content: z.string().trim().min(1).max(2000) }),
-).handler(async ({ data, context }) => {
+export const supportAddNote = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({ id: z.string().uuid(), content: z.string().trim().min(1).max(2000) })).parse(i)).handler(async ({ data, context }) => {
   const email = await assertAdmin(context);
   const { error } = await context.supabase
     .from("support_notes")
@@ -235,7 +242,8 @@ export const supportAddNote = adminFn(
   return { ok: true };
 });
 
-export const supportDraftReply = adminFn("POST", z.object({ id: z.string().uuid() })).handler(
+export const supportDraftReply = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({ id: z.string().uuid() })).parse(i)).handler(
   async ({ data, context }) => {
     await assertAdmin(context);
     const db = context.supabase;
@@ -264,10 +272,8 @@ export const supportDraftReply = adminFn("POST", z.object({ id: z.string().uuid(
   },
 );
 
-export const supportSendReply = adminFn(
-  "POST",
-  z.object({ id: z.string().uuid(), content: z.string().trim().min(1).max(4000), aiDrafted: z.boolean() }),
-).handler(async ({ data, context }) => {
+export const supportSendReply = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({ id: z.string().uuid(), content: z.string().trim().min(1).max(4000), aiDrafted: z.boolean(), approved: z.boolean().default(false) }).refine((v) => canSendSupportReply(v.content, v.aiDrafted, v.approved), "Review and approve the AI draft before sending")).parse(i)).handler(async ({ data, context }) => {
   const email = await assertAdmin(context);
   const db = context.supabase;
   const now = new Date().toISOString();
@@ -287,28 +293,27 @@ export const supportSendReply = adminFn(
       first_response_at: conv?.first_response_at ?? now,
       ai_assisted: (conv?.ai_assisted ?? false) || data.aiDrafted,
       status: "pending",
+      resolved_at: null,
     })
     .eq("id", data.id);
   return { ok: true };
 });
 
 /* Knowledge base */
-export const supportListKb = adminFn("GET").handler(async ({ context }) => {
+export const supportListKb = createServerFn({ method: "GET" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
   await assertAdmin(context);
   const { data } = await context.supabase.from("support_kb_articles").select("*").order("category").order("title");
   return data ?? [];
 });
 
-export const supportSaveKb = adminFn(
-  "POST",
-  z.object({
+export const supportSaveKb = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({
     id: z.string().uuid().optional(),
     title: z.string().trim().min(3).max(160),
     category: z.string().trim().min(2).max(40),
     content: z.string().trim().min(10).max(5000),
     isPublished: z.boolean(),
-  }),
-).handler(async ({ data, context }) => {
+  })).parse(i)).handler(async ({ data, context }) => {
   await assertAdmin(context);
   const row = {
     title: data.title,
@@ -325,7 +330,8 @@ export const supportSaveKb = adminFn(
   return { ok: true };
 });
 
-export const supportDeleteKb = adminFn("POST", z.object({ id: z.string().uuid() })).handler(async ({ data, context }) => {
+export const supportDeleteKb = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({ id: z.string().uuid() })).parse(i)).handler(async ({ data, context }) => {
   await assertAdmin(context);
   const { error } = await context.supabase.from("support_kb_articles").delete().eq("id", data.id);
   if (error) throw new Error(error.message);
@@ -333,21 +339,19 @@ export const supportDeleteKb = adminFn("POST", z.object({ id: z.string().uuid() 
 });
 
 /* Settings */
-export const supportGetSettings = adminFn("GET").handler(async ({ context }) => {
+export const supportGetSettings = createServerFn({ method: "GET" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
   await assertAdmin(context);
   const { data } = await context.supabase.from("site_settings").select("key, value").in("key", SETTING_KEYS);
   return Object.fromEntries((data ?? []).map((r: { key: string; value: string }) => [r.key, r.value ?? ""])) as Record<string, string>;
 });
 
-export const supportSaveSettings = adminFn(
-  "POST",
-  z.object({
+export const supportSaveSettings = createServerFn({ method: "POST" }).middleware([requireSupabaseAuth])
+  .inputValidator((i: unknown) => (z.object({
     support_ai_tone: z.string().trim().max(500),
     support_business_info: z.string().trim().max(3000),
     support_escalation_keywords: z.string().trim().max(1000),
     support_hours: z.string().trim().max(200),
-  }),
-).handler(async ({ data, context }) => {
+  })).parse(i)).handler(async ({ data, context }) => {
   await assertAdmin(context);
   const rows = Object.entries(data).map(([key, value]) => ({ key, value, updated_at: new Date().toISOString() }));
   const { error } = await context.supabase.from("site_settings").upsert(rows);
@@ -356,31 +360,10 @@ export const supportSaveSettings = adminFn(
 });
 
 /* Analytics */
-export function computeSupportStats(
-  rows: { status: string; ai_assisted: boolean; created_at: string; first_response_at: string | null; resolved_at: string | null }[],
-) {
-  const resolved = rows.filter((r) => r.status === "resolved");
-  const responded = rows.filter((r) => r.first_response_at);
-  const avgFirstResponseMin = responded.length
-    ? responded.reduce((s, r) => s + (new Date(r.first_response_at!).getTime() - new Date(r.created_at).getTime()), 0) /
-      responded.length /
-      60000
-    : 0;
-  return {
-    total: rows.length,
-    open: rows.filter((r) => r.status !== "resolved").length,
-    resolved: resolved.length,
-    escalated: rows.filter((r) => r.status === "escalated").length,
-    resolutionRate: rows.length ? Math.round((resolved.length / rows.length) * 100) : 0,
-    aiAssistedResolutions: resolved.filter((r) => r.ai_assisted).length,
-    avgFirstResponseMin: Math.round(avgFirstResponseMin * 10) / 10,
-  };
-}
-
-export const supportStats = adminFn("GET").handler(async ({ context }) => {
+export const supportStats = createServerFn({ method: "GET" }).middleware([requireSupabaseAuth]).handler(async ({ context }) => {
   await assertAdmin(context);
-  const { data } = await context.supabase
-    .from("support_conversations")
-    .select("status, ai_assisted, created_at, first_response_at, resolved_at");
-  return computeSupportStats(data ?? []);
+  const { data, error } = await context.supabase.rpc("support_analytics_summary");
+  if (error || !data?.[0]) throw new Error("Could not load support analytics");
+  const s = data[0];
+  return { total: Number(s.total), open: Number(s.open), resolved: Number(s.resolved), escalated: Number(s.escalated), resolutionRate: Number(s.resolution_rate), aiAssistedResolutions: Number(s.ai_assisted_resolutions), avgFirstResponseMin: Number(s.avg_first_response_min) };
 });

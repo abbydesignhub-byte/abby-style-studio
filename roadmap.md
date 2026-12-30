@@ -18,3 +18,9 @@
 - Order history for signed-in customers + guest lookup
 - AI styling: outfit advisor + custom print design generator
 - Paystack webhook URL to be pasted into the Paystack dashboard after publishing
+
+## Current support completion pass
+- [x] Repair support server function types and endpoint registration.
+- [x] Add Support Center inbox, customer history, notes, reviewed AI replies, knowledge editor, settings and analytics.
+- [x] Preserve storefront flows and improve chat mobile sizing, focus and error recovery.
+- [ ] Verify support persistence, admin workflows, storefront routes and regression tests.

@@ -4,6 +4,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { Logo } from "@/components/site/Logo";
+import { SupportCenter } from "@/components/support/SupportCenter";
 import {
   getIsAdmin,
   adminListOrders,
@@ -63,7 +64,8 @@ type Section =
   | "customers"
   | "payments"
   | "audit"
-  | "admins";
+  | "admins"
+  | "support";
 
 const SECTIONS: { key: Section; label: string }[] = [
   { key: "overview", label: "Dashboard" },
@@ -73,6 +75,7 @@ const SECTIONS: { key: Section; label: string }[] = [
   { key: "payments", label: "Payments" },
   { key: "audit", label: "Audit log" },
   { key: "admins", label: "Admin users" },
+  { key: "support", label: "Support Center" },
 ];
 
 type Status = (typeof ORDER_STATUSES)[number];
@@ -189,7 +192,7 @@ function AdminPage() {
         </nav>
       </aside>
 
-      <main className="flex-1 px-5 py-8">
+      <main className="min-w-0 flex-1 px-5 py-8">
         <header className="mb-6">
           <h1 className="font-display text-3xl tracking-wide">
             {SECTIONS.find((s) => s.key === section)?.label}
@@ -206,6 +209,7 @@ function AdminPage() {
         {section === "payments" && <PaymentsPanel />}
         {section === "audit" && <AuditPanel />}
         {section === "admins" && <AdminUsersPanel />}
+        {section === "support" && <SupportCenter />}
       </main>
     </div>
   );
