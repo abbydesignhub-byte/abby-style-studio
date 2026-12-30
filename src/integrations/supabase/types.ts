@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.17"
+    PostgrestVersion: "17.1"
   }
   public: {
     Tables: {
@@ -19,6 +19,7 @@ export type Database = {
           created_at: string
           email: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -38,6 +39,7 @@ export type Database = {
           id: string
           record_id: string | null
         }
+        ComputedFields: never
         Insert: {
           action: string
           admin_email?: string | null
@@ -69,6 +71,7 @@ export type Database = {
           times_used: number
           usage_limit: number | null
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string
@@ -112,6 +115,7 @@ export type Database = {
           status: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           admin_note?: string | null
           colour?: string | null
@@ -155,7 +159,7 @@ export type Database = {
           customer_name: string
           customer_phone: string
           id: string
-          items: Json
+          items: NonNullable<Json>
           order_number: string
           paid_at: string | null
           payment_channel: string | null
@@ -171,6 +175,7 @@ export type Database = {
           updated_at: string
           user_id: string | null
         }
+        ComputedFields: never
         Insert: {
           city?: string | null
           created_at?: string
@@ -179,7 +184,7 @@ export type Database = {
           customer_name: string
           customer_phone: string
           id?: string
-          items?: Json
+          items?: NonNullable<Json>
           order_number?: string
           paid_at?: string | null
           payment_channel?: string | null
@@ -203,7 +208,7 @@ export type Database = {
           customer_name?: string
           customer_phone?: string
           id?: string
-          items?: Json
+          items?: NonNullable<Json>
           order_number?: string
           paid_at?: string | null
           payment_channel?: string | null
@@ -240,6 +245,7 @@ export type Database = {
           stock_quantity: number
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           category?: string
           colors?: string[]
@@ -286,6 +292,7 @@ export type Database = {
           phone: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           full_name?: string | null
@@ -312,6 +319,7 @@ export type Database = {
           product_id: string | null
           rating: number
         }
+        ComputedFields: never
         Insert: {
           comment?: string | null
           created_at?: string
@@ -346,6 +354,7 @@ export type Database = {
           updated_at: string
           value: string
         }
+        ComputedFields: never
         Insert: {
           key: string
           updated_at?: string
@@ -377,6 +386,7 @@ export type Database = {
           subject: string | null
           tags: string[]
         }
+        ComputedFields: never
         Insert: {
           access_token?: string
           ai_assisted?: boolean
@@ -425,6 +435,7 @@ export type Database = {
           title: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           category?: string
           content: string
@@ -455,6 +466,7 @@ export type Database = {
           id: string
           sender: string
         }
+        ComputedFields: never
         Insert: {
           ai_drafted?: boolean
           author?: string | null
@@ -491,6 +503,7 @@ export type Database = {
           created_at: string
           id: string
         }
+        ComputedFields: never
         Insert: {
           author: string
           content: string
@@ -522,6 +535,7 @@ export type Database = {
           role: Database["public"]["Enums"]["app_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -549,7 +563,7 @@ export type Database = {
         Returns: boolean
       }
       list_admin_users: {
-        Args: never
+        Args: Record<PropertyKey, never>
         Returns: {
           email: string
           full_name: string
